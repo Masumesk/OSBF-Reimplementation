@@ -87,10 +87,25 @@ def run_iterations(current, kernels, iterations):
         current = update_image( current,best_differences)
     return current
 
-def osbf(image, radius, iterations):
-    image = image.astype(np.float32)
-    kernels = build_kernel_pairs(radius)
-    current = pad_image(image, radius)
+def filter_channel(channel, radius, kernels, iterations):
+    current = pad_image(channel, radius)
     current = run_iterations(current, kernels, iterations)
     result = remove_padding(current, radius)
     return result
+
+def osbf(image, radius, iterations):
+    image = image.astype(np.float32)
+    kernels = build_kernel_pairs(radius)
+    #grayscale
+    if image.ndim == 2:
+        return filter_channel(image, radius, kernels, iterations)
+
+    #multi-channel
+    elif image.ndim == 3:
+        result = np.empty_like(image)
+        for ch in range(image.shape[2]):
+            result[:, :, ch] = filter_channel(image[:, :, ch], radius, kernels, iterations)
+        return result
+
+    else:
+        raise ValueError("Invalid image dimensions")

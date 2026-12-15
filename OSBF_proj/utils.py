@@ -20,3 +20,11 @@ def remove_padding(current, r):
         return current
     result = current[r:-r, r:-r]
     return result
+def prepare_for_display(image):
+    image = np.clip(image, 0, 255)
+    image = image.astype(np.uint8)
+
+    if image.ndim == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    return image
