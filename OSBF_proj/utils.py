@@ -38,3 +38,20 @@ def update_best_difference(current, mean, best, best_abs, difference, difference
     cv2.copyTo(difference, mask, best)
 
     np.minimum(best_abs, difference_abs, out=best_abs)
+
+def build_noise_reference(current, threshold=30.0):
+
+    median = cv2.medianBlur(current, 3)
+
+    salt = cv2.compare(current, 255.0, cv2.CMP_EQ)
+    pepper = cv2.compare(current, 0.0, cv2.CMP_EQ)
+    suspected = cv2.bitwise_or(salt, pepper)
+    difference = cv2.absdiff(current, median)
+    outlier = cv2.compare(difference, threshold, cv2.CMP_GT)
+
+    cv2.bitwise_and(suspected, outlier, dst=suspected)
+
+    reference = current.copy()
+    cv2.copyTo(median, suspected, reference)
+
+    return reference

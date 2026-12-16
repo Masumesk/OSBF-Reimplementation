@@ -1,9 +1,8 @@
-
 import numpy as np
 
 from numba import njit
 
-from utils import pad_image, remove_padding
+from utils import pad_image, remove_padding, build_noise_reference
 from aosbf import compute_quarter_means
 
 
@@ -43,42 +42,43 @@ def fused_aosbf_update(current, a1, a2, a3, a4, output):
             output[y, x] = u + best
 
 
-def run_iterations(current, radius, iterations):
+def run_iterations(current, radius, iterations, robust=False, threshold=30.0):
 
     output = np.empty_like(current)
-
-    for _ in range(iterations):
+    for t in range(iterations):
 
         a1, a2, a3, a4 = compute_quarter_means(current, radius)
+        reference = current
 
-        fused_aosbf_update(current, a1, a2, a3, a4, output)
+        if robust and t == 0:
+            reference = build_noise_reference(current, threshold)
 
+        fused_aosbf_update(reference, a1, a2, a3, a4, output)
         current, output = output, current
 
     return current
 
-
-def filter_channel(channel, radius, iterations):
+def filter_channel(channel, radius, iterations, robust=False, threshold=30.0):
 
     current = pad_image(channel, radius)
-    current = run_iterations(current, radius, iterations)
+    current = run_iterations(current, radius, iterations, robust, threshold)
 
     return remove_padding(current, radius)
 
 
-def aosbf_numba(image, radius, iterations):
+def aosbf_numba(image, radius, iterations, robust=False, threshold=30.0):
 
     image = image.astype(np.float32)
 
     if image.ndim == 2:
-        return filter_channel(image, radius,iterations)
+        return filter_channel(image, radius,iterations, robust, threshold)
 
     elif image.ndim == 3:
 
         result = np.empty_like(image)
 
         for ch in range(image.shape[2]):
-            result[:, :, ch] = filter_channel(image[:, :, ch], radius, iterations)
+            result[:, :, ch] = filter_channel(image[:, :, ch], radius, iterations, robust, threshold)
 
         return result
 
