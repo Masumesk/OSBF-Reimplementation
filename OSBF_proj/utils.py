@@ -28,3 +28,13 @@ def prepare_for_display(image):
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
     return image
+
+def update_best_difference(current, mean, best, best_abs, difference, difference_abs, mask):
+
+    np.subtract(mean, current, out=difference)
+    np.abs(difference, out=difference_abs)
+
+    cv2.compare(difference_abs, best_abs, cv2.CMP_LT, dst=mask)
+    cv2.copyTo(difference, mask, best)
+
+    np.minimum(best_abs, difference_abs, out=best_abs)
