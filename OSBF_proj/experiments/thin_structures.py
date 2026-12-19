@@ -85,7 +85,7 @@ def make_masks(features, roi):
     flat = roi & (distance_to(foreground) > 5)
     regions = {}
     for name, mask in features.items():
-        # Use the nearby background to detect halos / spreading of a line.
+       
         ring = roi & ~foreground & (distance_to(mask) <= RADIUS + 2)
         regions[name] = (roi & mask, ring)
     return flat, regions
