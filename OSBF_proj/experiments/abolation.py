@@ -1,133 +1,171 @@
-import argparse
-import time
 from pathlib import Path
+import argparse, json, time
 import cv2
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from . import exp03_approximation_error as base
+from skimage.metrics import structural_similarity
+from skimage.color import rgb2lab, deltaE_ciede2000
+from osbf_numba import osbf_numba
+from aosbf_numba import aosbf_numba
 
-RADII = (1, 2, 5)
-ITERATIONS = (1, 10, 30, 100)
-NOISE_CASES = (('Gaussian', 0), ('Gaussian', 25), ('Gaussian', 50),
-               ('Impulse', .05), ('Impulse', .20), ('Impulse', .40))
-MODES = {'Original': (False, False, 0.), 'MR': (True, False, 0.),
-         'Line_m0': (False, True, 0.), 'Line_m5': (False, True, 5.),
-         'MR_Line_m0': (True, True, 0.), 'MR_Line_m5': (True, True, 5.)}
-SYN_NAMES = {'line_1px_0deg', 'line_1px_90deg', 'line_2px_90deg',
-             'line_3px_45deg', 'line_5px_90deg', 'thin_ring', 'edge_30deg', 'edge_90deg'}
-KEYS = ['Dataset','Image','Noise','Level','Radius','Iterations','Seed']
-GROUP = ['Dataset','Noise','Level','Radius','Iterations','Mode']
-THRESHOLD = 30.
-ROOT = base.ROOT / 'results' / 'exp03b_modification_impact'
+ROOT=Path(__file__).resolve().parents[2]
+SEED=42; RADIUS=2; THRESHOLD=30.; MARGIN=5.
+ITERATIONS=(1,10,30)
+CONDITIONS=('Clean','Gaussian25','Impulse20','Mixed')
+VARIANTS={'Original':(False,False),'MR':(True,False),'Line':(False,True),'MR_Line':(True,True)}
+FAMILIES={'OSBF':osbf_numba,'AOSBF':aosbf_numba}
+cv2.setNumThreads(1)
 
+def rmse(d,mask=None):
+    x=d if mask is None else d[mask]
+    return float(np.sqrt(np.mean(x.astype(np.float64)**2))) if x.size else np.nan
 
-def timed(fn, im, r, t, mode, repeats):
-    robust, line, margin = MODES[mode]
-    times = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        out = fn(im, r, t, robust=robust, threshold=THRESHOLD,
-                 line_windows=line, line_margin=margin)
-        times.append(time.perf_counter()-start)
-    return out, float(np.median(times))
+def edges(x):
+    if x.ndim==3: return np.logical_or.reduce([edges(x[...,c]) for c in range(3)])
+    return cv2.Canny(np.rint(np.clip(x,0,255)).astype(np.uint8),50,100,L2gradient=True)>0
 
+def masks(x):
+    e=edges(x)
+    d=cv2.distanceTransform((~e).astype(np.uint8),cv2.DIST_L2,cv2.DIST_MASK_PRECISE) if e.any() else np.full(e.shape,np.inf)
+    m=cv2.boxFilter(x,-1,(5,5),borderType=cv2.BORDER_REPLICATE)
+    s=np.sqrt(np.maximum(cv2.boxFilter(x*x,-1,(5,5),borderType=cv2.BORDER_REPLICATE)-m*m,0))
+    if x.ndim==3: s=s.max(axis=-1)
+    return e,d<=2,(d>5)&(s<=5)
 
-def save_montage(clean, noisy, outputs, path, title, roi):
-    fig, axes = plt.subplots(len(MODES), 5, figsize=(14, 2.55*len(MODES)),
-                             squeeze=False, layout='constrained')
-    for i,(mode,(a,b)) in enumerate(outputs.items()):
-        for j,(label,img) in enumerate(zip(('Original image','Input', 'OSBF','AOSBF','Absolute difference'),
-                                           (clean,noisy,a,b,np.abs(a-b)))):
-            ax=axes[i,j]
-            handle=ax.imshow(img[roi],cmap='magma' if j==4 else 'gray',vmin=0,
-                             vmax=base.DIFF_MAX if j==4 else 255,interpolation='nearest')
-            ax.set_title(f'{mode} | {label}' if j>=2 else label, fontsize=9)
-            ax.axis('off')
-    fig.colorbar(handle,ax=axes[:,4].tolist(),shrink=.65,label='Absolute intensity difference (0–30)')
-    fig.suptitle(title); path.parent.mkdir(parents=True,exist_ok=True)
-    fig.savefig(path,dpi=130); plt.close(fig)
+def edge_f1(e,y):
+    p=edges(y); k=np.ones((3,3),np.uint8)
+    if not e.any(): return np.nan
+    if not p.any(): return 0.
+    precision=(p & (cv2.dilate(e.astype(np.uint8),k)>0)).sum()/p.sum()
+    recall=(e & (cv2.dilate(p.astype(np.uint8),k)>0)).sum()/e.sum()
+    return 2*precision*recall/(precision+recall) if precision+recall else 0.
 
+def noise_cases(x,i):
+    rng=np.random.default_rng([SEED,i]); z=rng.normal(0,25,x.shape)
+    u=rng.random(x.shape[:2]); selected=(u<.1)|(u>=.9)
+    g=np.clip(x+z,0,255).astype(np.float32)
+    for name,base in [('Clean',x),('Gaussian25',g),('Impulse20',x),('Mixed',g)]:
+        y=base.copy(); hit=np.zeros(u.shape,bool)
+        if name in ('Impulse20','Mixed'):
+            y[u<.1]=0; y[u>=.9]=255; hit=selected
+        yield name,y,hit
 
-def save_results(df,root):
-    table=root/'tables'; table.mkdir(parents=True,exist_ok=True)
-    df.to_csv(table/'detailed_results.csv',index=False)
-    metrics=[c for c in df.select_dtypes(include='number').columns if c not in KEYS+['Margin','Threshold']]
-    summary=df.groupby(GROUP,as_index=False)[metrics].mean()
-    summary.to_csv(table/'summary_results.csv',index=False)
-    df.sort_values('Diff_RMSE',ascending=False).to_csv(table/'largest_differences.csv',index=False)
-    original=df[df.Mode=='Original'][KEYS+metrics]
-    paired=df[df.Mode!='Original'].merge(original,on=KEYS,suffixes=('','_original'),validate='many_to_one')
-    for m in metrics:
-        # Perfect clean reconstruction can produce infinite PSNR; inf-inf is undefined.
-        paired['Delta_'+m]=paired[m]-paired[m+'_original']
-    paired.to_csv(table/'paired_vs_original.csv',index=False)
-    delta=['Delta_'+m for m in metrics]
-    paired.groupby(GROUP,as_index=False)[delta].mean().to_csv(table/'paired_summary.csv',index=False)
-    for (dataset,noise,level,r),g in summary.groupby(['Dataset','Noise','Level','Radius']):
-        for metric in ('Diff_RMSE','Near_Diff_RMSE','Flat_Diff_RMSE','Diff_gt10_pct','Contrast_gap_abs_pct','OSBF_PSNR','AOSBF_PSNR','OSBF_Flat_RMSE','AOSBF_Flat_RMSE','OSBF_Time_s','AOSBF_Time_s','Speedup'):
-            if not g[metric].replace([np.inf,-np.inf],np.nan).notna().any(): continue
-            fig,ax=plt.subplots(figsize=(7.6,4.4))
-            for mode in MODES:
-                p=g[g.Mode==mode].sort_values('Iterations')
-                ax.plot(p.Iterations,p[metric].replace([np.inf,-np.inf],np.nan),'o-',label=mode)
-            ax.set(xscale='log',xlabel='Iterations',ylabel=metric,title=f'{dataset} | {noise} {level:g} | r={r}')
-            ax.set_xticks(sorted(g.Iterations.unique()),labels=[str(x) for x in sorted(g.Iterations.unique())]); ax.grid(alpha=.25); ax.legend(fontsize=8,ncol=2); fig.tight_layout()
-            path=root/'plots'/dataset/f'{noise}_{level:g}'/f'r{r}'/f'{metric}.png'; path.parent.mkdir(parents=True,exist_ok=True)
-            fig.savefig(path,dpi=130); plt.close(fig)
+def quality(x,y,e,near,flat,hit,lab):
+    d=y-x; r=rmse(d); axis=-1 if x.ndim==3 else None
+    q=dict(RMSE=r,PSNR=20*np.log10(255/r) if r else np.inf,
+           SSIM=structural_similarity(x,y,data_range=255,channel_axis=axis),
+           Edge_F1=edge_f1(e,y),Near_RMSE=rmse(d,near),Flat_RMSE=rmse(d,flat),
+           Impulse_RMSE=rmse(d,hit),Near_Impulse_RMSE=rmse(d,hit&near),
+           NonImpulse_RMSE=rmse(d,~hit) if hit.any() else np.nan)
+    if lab is not None: q['DeltaE00']=float(deltaE_ciede2000(lab,rgb2lab(y/255.)).mean())
+    return q
 
+def compare(x,a,b,near,flat):
+    d=(b-a).astype(np.float64); e=(a-x).astype(np.float64); ad=np.abs(d)
+    spatial=ad.max(axis=-1) if x.ndim==3 else ad
+    channels=[rmse(d[...,c]) for c in range(3)] if x.ndim==3 else [rmse(d)]
+    return dict(Approx_RMSE=rmse(d),Channel_RMSE_mean=np.mean(channels),Approx_p99=np.percentile(ad,99),
+                Pixel_gt10_pct=100*np.mean(spatial>10),Near_Approx_RMSE=rmse(d,near),Flat_Approx_RMSE=rmse(d,flat),
+                Approx_MSE=np.mean(d*d),Cross_Term=2*np.mean(e*d),Delta_MSE=np.mean((e+d)**2)-np.mean(e*e))
+
+def montage(x,y,outputs,path):
+    fig,ax=plt.subplots(5,3,figsize=(10,14),layout='constrained')
+    for a in ax.flat: a.axis('off')
+    def show(a,img,title,diff=False):
+        h=a.imshow(img if diff or img.ndim==2 else np.clip(img/255,0,1),cmap='magma' if diff else 'gray',vmin=0,vmax=30 if diff else 255); a.set_title(title,fontsize=10); return h
+    show(ax[0,0],x,'Original')
+    if not np.array_equal(x,y): show(ax[0,1],y,'Input')
+    for j,v in enumerate(VARIANTS,1):
+        a,b=outputs['OSBF',v],outputs['AOSBF',v]
+        show(ax[j,0],a,'OSBF | '+v); show(ax[j,1],b,'AOSBF | '+v)
+        d=np.abs(a-b); h=show(ax[j,2],d.mean(axis=-1) if d.ndim==3 else d,'Absolute difference',True)
+    fig.colorbar(h,ax=ax[1:,2].tolist(),label='Mean absolute difference (clipped at 30)'); path.parent.mkdir(parents=True,exist_ok=True); fig.savefig(path,dpi=120); plt.close(fig)
+
+def summarize(q,p,root):
+    tab=root/'tables'; tab.mkdir(parents=True,exist_ok=True)
+    q.to_csv(tab/'quality_detailed.csv',index=False); p.to_csv(tab/'approximation_detailed.csv',index=False)
+    keys=['Dataset','Image','Condition','Iterations']; group=['Dataset','Condition','Iterations']
+    metrics=[c for c in q.select_dtypes('number') if c not in ('Iterations','Time_s')]
+    q.groupby(group+['Family','Variant'])[metrics+['Time_s']].mean().to_csv(tab/'quality_summary.csv')
+    # Factorial contrasts on matched images, not differences of unrelated averages.
+    rows=[]
+    for k,g in q.groupby(keys+['Family']):
+        g=g.set_index('Variant')
+        for m in metrics+['Time_s']:
+            o,a,b,c=[g.loc[v,m] for v in VARIANTS]
+            if not np.all(np.isfinite([o,a,b,c])): continue
+            rows.append(dict(zip(keys+['Family'],k),Metric=m,MR_only=a-o,Line_only=b-o,Combined=c-o,MR_with_Line=c-b,Line_with_MR=c-a,Interaction=c-a-b+o))
+    effects=pd.DataFrame(rows); effects.to_csv(tab/'factorial_effects.csv',index=False)
+    effects.groupby(group+['Family','Metric'])[['MR_only','Line_only','Combined','MR_with_Line','Line_with_MR','Interaction']].agg(['mean','std','count']).to_csv(tab/'factorial_summary.csv')
+    pm=[c for c in p.select_dtypes('number') if c!='Iterations']
+    base=p[p.Variant=='Original'][keys+['Approx_RMSE']].rename(columns={'Approx_RMSE':'Original_Approx_RMSE'})
+    p=p.merge(base,on=keys,validate='many_to_one'); p['Approx_change']=p.Approx_RMSE-p.Original_Approx_RMSE
+    p['AOSBF_better']=np.where(np.isfinite(p.Delta_MSE),(p.Delta_MSE < -1e-6).astype(float),np.nan)
+    p['OSBF_better']=(p.Delta_MSE>1e-6).astype(float); p['Equal_MSE']=(p.Delta_MSE.abs()<=1e-6).astype(float)
+    p.to_csv(tab/'approximation_paired.csv',index=False)
+    ps=p.groupby(group+['Variant'])[pm+['Approx_change','AOSBF_better','OSBF_better','Equal_MSE']].mean().reset_index(); ps.to_csv(tab/'approximation_summary.csv',index=False)
+    p.sort_values('Approx_RMSE',ascending=False).head(30).to_csv(tab/'worst_approximation.csv',index=False)
+  
+    plot=root/'plots'; plot.mkdir(exist_ok=True)
+    for ds in q.Dataset.unique():
+        z=q[(q.Dataset==ds)&(q.Iterations==10)]
+        for metric in ['PSNR','SSIM','Edge_F1','Flat_RMSE','Near_RMSE','Time_s']:
+            fig,axes=plt.subplots(1,2,figsize=(12,4),layout='constrained')
+            for ax,(family,g) in zip(axes,z.groupby('Family')):
+                pivot=g.groupby(['Condition','Variant'])[metric].mean().unstack().reindex(index=CONDITIONS,columns=VARIANTS)
+                pivot.plot.bar(ax=ax,rot=15); ax.set_title(family); ax.set_ylabel(metric); ax.legend(fontsize=8)
+            fig.savefig(plot/f'{ds}_{metric}_t10.png',dpi=140); plt.close(fig)
+        z=p[(p.Dataset==ds)&(p.Iterations==10)]
+        fig,axes=plt.subplots(1,2,figsize=(12,4),layout='constrained')
+        z.groupby(['Condition','Variant']).Approx_RMSE.mean().unstack().reindex(index=CONDITIONS,columns=VARIANTS).plot.bar(ax=axes[0],rot=15); axes[0].set_ylabel('Approximation RMSE')
+        for v,g in z.groupby('Variant'): axes[1].scatter(g.Approx_RMSE,g.Delta_PSNR,s=12,alpha=.6,label=v)
+        axes[1].axhline(0,color='gray'); axes[1].set(xlabel='Approximation RMSE',ylabel='AOSBF - OSBF PSNR (dB)'); axes[1].legend(fontsize=8)
+        fig.savefig(plot/f'{ds}_approximation_quality_t10.png',dpi=140); plt.close(fig)
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--dataset',choices=('synthetic','set12','both'),default='both'); p.add_argument('--quick',action='store_true'); p.add_argument('--repeats',type=int,default=3); p.add_argument('--seed',type=int,default=42); p.add_argument('--no-visuals',action='store_true'); args=p.parse_args()
-    if args.repeats<1 or args.seed<0: p.error('repeats must be positive and seed nonnegative')
-    root=ROOT/f'seed{args.seed}'/('quick' if args.quick else 'full')/args.dataset
-    root.mkdir(parents=True,exist_ok=True)
-    test=np.full((32,32),100,np.float32); test[12,12]=255
-    for fn in (base.osbf_numba,base.aosbf_numba):
-        for robust,line,margin in MODES.values():
-            fn(test,2,1,robust=robust,threshold=THRESHOLD,line_windows=line,line_margin=margin)
-    records=[]
-    for dataset in (('synthetic','set12') if args.dataset=='both' else (args.dataset,)):
-        cases=base.synthetic_cases() if dataset=='synthetic' else base.natural_cases()
-        for i,(name,clean,feature) in enumerate(cases):
-            if dataset=='synthetic' and name not in SYN_NAMES: continue
-            if args.quick and ((dataset=='synthetic' and name!='line_5px_90deg') or (dataset=='set12' and i>0)): continue
-            near,flat=base.regions(clean); mask=ring=None
-            if feature is not None:
-                central=np.zeros_like(feature); central[16:-16,16:-16]=True
-                dist=cv2.distanceTransform((~feature).astype(np.uint8),cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
-                mask=feature&central; ring=(~feature)&central&(dist<=4)
-            seed=args.seed if dataset=='synthetic' else [args.seed,i]
-            gaussian=np.random.default_rng(seed).normal(0,1,clean.shape)
-            impulse=np.random.default_rng(seed).random(clean.shape)
-            for noise,level in ((('Gaussian',25),('Impulse',.20)) if args.quick else NOISE_CASES):
-                if noise=='Gaussian': noisy=np.clip(clean+level*gaussian,0,255).astype(np.float32)
-                else:
-                    noisy=clean.copy(); noisy[impulse<level/2]=0; noisy[impulse>=1-level/2]=255
-                for r in ((2,) if args.quick else RADII):
-                    for t in ((10,100) if args.quick else ITERATIONS):
-                        outputs={}
-                        for mode,(robust,line,margin) in MODES.items():
-                            a,ta=timed(base.osbf_numba,noisy,r,t,mode,args.repeats)
-                            b,tb=timed(base.aosbf_numba,noisy,r,t,mode,args.repeats)
-                            metrics=base.evaluate(clean,a,b,near,flat,mask,ring)
-                            metrics.update(OSBF_Near_RMSE=base.rmse(a-clean,near), AOSBF_Near_RMSE=base.rmse(b-clean,near),
-                                           OSBF_Flat_RMSE=base.rmse(a-clean,flat), AOSBF_Flat_RMSE=base.rmse(b-clean,flat),
-                                           OSBF_RMSE=base.rmse(a-clean),AOSBF_RMSE=base.rmse(b-clean),
-                                           Contrast_gap_abs_pct=abs(metrics['OSBF_Contrast_pct']-metrics['AOSBF_Contrast_pct']))
-                            records.append(dict(Dataset=dataset,Image=name,Noise=noise,Level=level,Radius=r,Iterations=t,Seed=args.seed,
-                                                Mode=mode,Robust=robust,Line_windows=line,Margin=margin,Threshold=THRESHOLD,
-                                                OSBF_Time_s=ta,AOSBF_Time_s=tb,Speedup=ta/tb,**metrics))
-                            outputs[mode]=(a,b)
-                        if not args.no_visuals and r==2 and t in (10,100) and (noise,level) in (('Gaussian',25),('Impulse',.20)):
-                            path=Path(dataset)/f'{noise}_{level:g}'/f'r{r}_t{t}'/f'{name}.png'
-                            title=f'{name} | {noise} {level:g} | r={r} | t={t}'
-                            roi=base.zoom_roi(np.maximum.reduce([np.abs(a-b) for a,b in outputs.values()]))
-                            save_montage(clean,noisy,outputs,root/'montages'/path,title,np.s_[:,:])
-                            save_montage(clean,noisy,outputs,root/'zoomed'/path,title+' | highest difference ROI',roi)
-                    print(f'{dataset} {name} {noise} {level:g} r={r} done',flush=True)
-            pd.DataFrame(records).to_csv(root/'partial_results.csv',index=False)
-    if not records: raise RuntimeError('No results')
-    save_results(pd.DataFrame(records),root); print(f'Results: {root}')
+    parser=argparse.ArgumentParser(); parser.add_argument('--dataset',choices=['set12','bsds20','both'],default='both'); parser.add_argument('--quick',action='store_true'); parser.add_argument('--root',type=Path,default=ROOT); args=parser.parse_args()
+    root=args.root/'results'/'exp04_ablation'/f'seed{SEED}'/('quick' if args.quick else 'full')
+    for ds in ('Set12','BSDS20'):
+        if args.dataset!='both' and args.dataset!=ds.lower(): continue
+        dest=root/ds; dest.mkdir(parents=True,exist_ok=True)
+        folder=args.root/'datasets'/ds; paths=sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.bmp','.tif','.tiff'})
+        if not paths: raise FileNotFoundError(folder)
+        if len(paths)!=(12 if ds=='Set12' else 20): print('WARNING: unexpected image count',ds,len(paths))
+        if args.quick: paths=paths[:1]
+        its=(10,) if args.quick else ITERATIONS
+        (dest/'config.json').write_text(json.dumps(dict(seed=SEED,radius=RADIUS,threshold=THRESHOLD,line_margin=MARGIN,iterations=its,conditions=CONDITIONS,images=[str(p.relative_to(folder)) for p in paths],timing_repeats_t10=3),indent=2))
+        color=ds=='BSDS20'; test=np.full((32,32,3) if color else (32,32),100,np.float32); test[10,10]=255
+        for fn in FAMILIES.values():
+            for mr,line in VARIANTS.values(): fn(test,RADIUS,1,robust=mr,threshold=THRESHOLD,line_windows=line,line_margin=MARGIN)
+        qr=[]; pr=[]; inputs=[]
+        for i,path in enumerate(paths):
+            x=cv2.imread(str(path),cv2.IMREAD_COLOR if color else cv2.IMREAD_GRAYSCALE)
+            if x is None: raise ValueError(path)
+            if color: x=cv2.cvtColor(x,cv2.COLOR_BGR2RGB)
+            x=x.astype(np.float32); name='__'.join(path.relative_to(folder).parts); e,near,flat=masks(x); lab=rgb2lab(x/255.) if color else None
+            for condition,y,hit in noise_cases(x,i):
+                if args.quick and condition!='Mixed': continue
+                inputs.append(dict(Dataset=ds,Image=name,Condition=condition,**quality(x,y,e,near,flat,hit,lab)))
+                for t in its:
+                    keys=dict(Dataset=ds,Image=name,Condition=condition,Iterations=t); outputs={}; scores={}; times={}
+                    jobs=[(f,v) for f in FAMILIES for v in VARIANTS]; rng=np.random.default_rng([SEED,i,CONDITIONS.index(condition),t]); repeats=3 if t==10 else 1
+                    for rep in range(repeats):
+                        for j in rng.permutation(len(jobs)):
+                            f,v=jobs[j]; mr,line=VARIANTS[v]; start=time.perf_counter(); out=FAMILIES[f](y,RADIUS,t,robust=mr,threshold=THRESHOLD,line_windows=line,line_margin=MARGIN); elapsed=time.perf_counter()-start
+                            times.setdefault((f,v),[]).append(elapsed); outputs[f,v]=np.clip(out,0,255)
+                    for (f,v),out in outputs.items():
+                        s=quality(x,out,e,near,flat,hit,lab); s['Time_s']=float(np.median(times[f,v])); scores[f,v]=s; qr.append(dict(keys,Family=f,Variant=v,**s))
+                    for v in VARIANTS:
+                        a,b=scores['OSBF',v],scores['AOSBF',v]; row=compare(x,outputs['OSBF',v],outputs['AOSBF',v],near,flat)
+                        for m in a:
+                            if m!='Time_s': row['Delta_'+m]=b[m]-a[m] if np.isfinite(a[m]) and np.isfinite(b[m]) else np.nan
+                        row['Speedup']=a['Time_s']/b['Time_s']; pr.append(dict(keys,Variant=v,**row))
+                    if i<2 and t==10: montage(x,y,outputs,dest/'montages'/condition/(name+'.png'))
+                print(ds,name,condition,'done',flush=True)
+            pd.DataFrame(qr).to_csv(dest/'partial_quality.csv',index=False); pd.DataFrame(pr).to_csv(dest/'partial_approximation.csv',index=False)
+        pd.DataFrame(inputs).to_csv(dest/'input_quality.csv',index=False); summarize(pd.DataFrame(qr),pd.DataFrame(pr),dest)
 
 if __name__=='__main__': main()
